@@ -561,7 +561,31 @@ def check_krdp_git(apply: bool, force_vcs: bool = False) -> CheckResult:
     cur_rel = int(read_var(text, "pkgrel") or "1")
     cur_base = cur_ver.split(".r", 1)[0]
 
-    cmake = http_get_text("https://invent.kde.org/plasma/krdp/-/raw/master/CMakeLists.txt")
+    # Use git protocol rather than GitLab web raw URLs, which may return 403 to cloud runner IPs.
+    with tempfile.TemporaryDirectory() as tmp:
+        repo_dir = Path(tmp) / "krdp.git"
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--bare",
+                "--depth=1",
+                "--filter=blob:none",
+                "--single-branch",
+                "--branch",
+                "master",
+                "https://invent.kde.org/plasma/krdp.git",
+                str(repo_dir),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cmake = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "show", "HEAD:CMakeLists.txt"],
+            text=True,
+        )
+
     m = re.search(r'^set\(PROJECT_VERSION\s+"([^"]+)"\)', cmake, re.M)
     if not m:
         return CheckResult("krdp-git", "error", cur_ver, "?", "Cannot parse PROJECT_VERSION from CMakeLists.txt")

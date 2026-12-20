@@ -37,7 +37,7 @@ jobs:
     outputs:
       updated_packages: ${{ steps.commit.outputs.updated_packages }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
