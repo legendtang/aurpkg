@@ -1,0 +1,157 @@
+name: Check & Auto-Update Packages
+
+on:
+  schedule:
+    # 00:37 UTC = 08:37 UTC+8 daily (off top-of-hour to avoid runner queue spikes)
+    - cron: "37 0 * * *"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Single package to check (empty = all)"
+        required: false
+        default: ""
+        type: string
+      apply:
+        description: "Apply updates, commit to main, and push to AUR"
+        required: false
+        default: true
+        type: boolean
+      force_vcs:
+        description: "Force bump VCS packages (krdp-git) even if PROJECT_VERSION unchanged"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: aur-update
+  cancel-in-progress: false
+
+jobs:
+  check-and-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      updated_packages: ${{ steps.commit.outputs.updated_packages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run upstream version checker
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLY: ${{ github.event_name == 'schedule' && 'true' || inputs.apply }}
+          TARGET_PKG: ${{ inputs.package }}
+          FORCE_VCS: ${{ inputs.force_vcs }}
+        run: |
+          set -euo pipefail
+          args=(--report-json /tmp/update-report.json)
+          if [[ "$APPLY" == "true" ]]; then
+            args+=(--apply)
+          fi
+          if [[ -n "$TARGET_PKG" ]]; then
+            args+=(--package "$TARGET_PKG")
+          fi
+          if [[ "$FORCE_VCS" == "true" ]]; then
+            args+=(--force-vcs)
+          fi
+          python3 .github/scripts/check_updates.py "${args[@]}"
+
+          updated=$(python3 -c 'import json; d=json.load(open("/tmp/update-report.json")); print(" ".join(x["package"] for x in d if x["changed"]))')
+          echo "updated=$updated" >> "$GITHUB_OUTPUT"
+          echo "Updated packages: ${updated:-none}"
+
+      - name: Regenerate .SRCINFO in Arch Linux container
+        if: steps.check.outputs.updated != ''
+        env:
+          UPDATED: ${{ steps.check.outputs.updated }}
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/work" -w /work -e UPDATED="$UPDATED" archlinux:base-devel bash -euo pipefail -c '
+            useradd -m builder
+            for pkg in $UPDATED; do
+              bash -n "$pkg/PKGBUILD"
+              su - builder -c "cd /work/$pkg && makepkg --printsrcinfo" > "$pkg/.SRCINFO"
+            done
+          '
+
+      - name: Commit and push updates to main
+        id: commit
+        if: steps.check.outputs.updated != ''
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          updated_pkgs=$(python3 -c 'import json; d=json.load(open("/tmp/update-report.json")); print(" ".join(x["package"] for x in d if x["changed"]))')
+          summary=$(python3 -c 'import json; d=json.load(open("/tmp/update-report.json")); print(", ".join(x["package"] + " " + x["latest"] for x in d if x["changed"]))')
+
+          for pkg in $updated_pkgs; do
+            git add "$pkg/PKGBUILD" "$pkg/.SRCINFO"
+          done
+
+          if git diff --cached --quiet; then
+            echo "updated_packages=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "chore(aur): update ${summary}"
+          git push origin HEAD:main
+          echo "updated_packages=${updated_pkgs}" >> "$GITHUB_OUTPUT"
+
+      - name: Report manual-action or error items via GitHub Issue
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -f /tmp/update-report.json ]] || exit 0
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          report = json.load(open("/tmp/update-report.json", encoding="utf-8"))
+          alerts = [r for r in report if r["status"] in ("needs-manual", "error")]
+          if not alerts:
+              print("No manual-action items or errors.")
+              raise SystemExit(0)
+
+          title = "Upstream AUR update check: manual attention needed"
+          lines = [
+              f"Automated check run: https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              "",
+          ]
+          for r in alerts:
+              lines.append(f"### `{r['package']}` (`{r['status']}`)")
+              lines.append(f"- Current: `{r['current']}` -> Latest: `{r['latest']}`")
+              lines.append(f"- Details: {r['message']}")
+              lines.append("")
+          body = "\n".join(lines)
+
+          # Reuse an existing open issue with the same title if present
+          existing = json.loads(
+              subprocess.check_output(
+                  ["gh", "issue", "list", "--state", "open", "--search", f'"{title}" in:title', "--json", "number,title"],
+                  text=True,
+              )
+          )
+          matched = [i["number"] for i in existing if i["title"] == title]
+          if matched:
+              subprocess.run(["gh", "issue", "edit", str(matched[0]), "--body", body], check=True)
+              print(f"Updated issue #{matched[0]}")
+          else:
+              subprocess.run(["gh", "issue", "create", "--title", title, "--body", body], check=True)
+              print("Created new alert issue")
+          PY
+
+  sync-aur:
+    needs: check-and-update
+    if: needs.check-and-update.outputs.updated_packages != ''
+    uses: ./.github/workflows/push-aur.yml
+    with:
+      packages: ${{ needs.check-and-update.outputs.updated_packages }}
+    secrets: inherit

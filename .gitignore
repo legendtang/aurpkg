@@ -1,0 +1,20 @@
+# Local scratch & non-maintained AUR clones
+/bisheng-src/
+/ohos-src/
+/deepin-wine-welink/
+/uuyc-bin/
+/krdp-git/adoption-request-*.txt
+/krdp-git/krdp/
+
+# makepkg build & download artifacts
+*.pkg.tar.*
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.rpm
+*.exe
+*.zip
+src/
+pkg/
+__pycache__/
+*.pyc

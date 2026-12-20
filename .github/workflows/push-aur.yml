@@ -1,0 +1,142 @@
+name: Push to AUR
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'bisheng-compiler/**'
+      - 'bisheng-compiler15/**'
+      - 'krdp-git/**'
+      - 'lowlat/**'
+      - 'ohos-sdk/**'
+      - 'welink-wine/**'
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated packages to sync (empty = all packages in aur-packages.txt)"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      packages:
+        description: "Space-separated packages to sync"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-push
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.list.outputs.packages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine packages to sync
+        id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          mapfile -t allowed < <(grep -Ev '^\s*(#|$)' aur-packages.txt)
+          pkgs=()
+
+          if [[ -n "$INPUT_PACKAGES" ]]; then
+            for p in $INPUT_PACKAGES; do
+              pkgs+=("$p")
+            done
+          elif [[ "$EVENT" == "workflow_dispatch" ]]; then
+            pkgs=("${allowed[@]}")
+          else
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+              mapfile -t changed < <(git diff --name-only "$BEFORE_SHA" HEAD | cut -d/ -f1 | sort -u)
+            else
+              changed=("${allowed[@]}")
+            fi
+            for c in "${changed[@]}"; do
+              for a in "${allowed[@]}"; do
+                if [[ "$c" == "$a" ]]; then
+                  pkgs+=("$c")
+                  break
+                fi
+              done
+            done
+          fi
+
+          echo "packages=${pkgs[*]}" >> "$GITHUB_OUTPUT"
+          echo "Selected packages: ${pkgs[*]:-none}"
+
+  validate:
+    needs: detect
+    if: needs.detect.outputs.packages != ''
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate PKGBUILD syntax and .SRCINFO consistency
+        env:
+          PACKAGES: ${{ needs.detect.outputs.packages }}
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          chown -R builder:builder .
+          for pkg in $PACKAGES; do
+            echo "::group::Validate $pkg"
+            bash -n "$pkg/PKGBUILD"
+            actual=$(su - builder -c "cd '$PWD/$pkg' && makepkg --printsrcinfo")
+            if ! diff -u "$pkg/.SRCINFO" <(printf '%s\n' "$actual"); then
+              echo "::error::$pkg/.SRCINFO is out of sync with $pkg/PKGBUILD"
+              exit 1
+            fi
+            echo "$pkg OK"
+            echo "::endgroup::"
+          done
+
+  push:
+    needs: [detect, validate]
+    if: needs.detect.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure AUR SSH key
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "::error::AUR_SSH_PRIVATE_KEY secret is not configured"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_aur
+          chmod 600 ~/.ssh/id_aur
+          cat > ~/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/id_aur
+            IdentitiesOnly yes
+          EOF
+          chmod 600 ~/.ssh/config
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Push packages to AUR
+        env:
+          PACKAGES: ${{ needs.detect.outputs.packages }}
+        run: bash .github/scripts/push_aur.sh $PACKAGES
